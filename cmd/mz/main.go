@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,7 +17,7 @@ import (
 	"github.com/matteodante/mz-cli/pkg/mz"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type commonFlags struct {
 	baseURL string
@@ -137,6 +136,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return cmdUser(ctx, cf, subArgs, stdout, stderr)
 	case "search":
 		return cmdSearch(ctx, cf, subArgs, stdout, stderr)
+	case "bookmarks":
+		return cmdBookmarks(cf, subArgs, stdout, stderr)
 	case "mcp":
 		return cmdMCP(ctx, cf, subArgs, stderr)
 	default:
@@ -278,8 +279,10 @@ func cmdThread(ctx context.Context, cf commonFlags, args []string, stdout, stder
 	all := fs.Bool("all", false, "Fetch comment pages up to --max-pages and reattach cross-page replies")
 	maxPages := fs.Int("max-pages", 10, "Maximum pages when --all is set")
 	since := fs.Int64("since", 0, "Fetch only comments newer than sequence number")
+	comment := fs.Int64("comment", 0, "Focus a specific comment with its ancestor path and replies")
+	resume := fs.Bool("resume", false, "Resume from saved local bookmark and update it")
 	flat := fs.Bool("flat", false, "Flatten nested comment tree")
-	rawID, err := parseOnePositional(fs, args, "mz thread <id> [--page N] [--all] [--since SEQ] [--flat]")
+	rawTarget, err := parseOnePositional(fs, args, "mz thread <id|url> [--page N] [--all] [--since SEQ] [--comment ID] [--resume] [--flat]")
 	if err != nil {
 		return err
 	}
@@ -290,21 +293,108 @@ func cmdThread(ctx context.Context, cf commonFlags, args []string, stdout, stder
 	if *page < 1 {
 		return fmt.Errorf("page must be >= 1")
 	}
-	id, err := strconv.ParseInt(rawID, 10, 64)
-	if err != nil || id < 1 {
-		return fmt.Errorf("invalid thread id %q", rawID)
+
+	visited := visitedFlags(fs)
+	if visited["since"] && *since < 0 {
+		return fmt.Errorf("since must be >= 0")
+	}
+	if visited["comment"] && *comment < 1 {
+		return fmt.Errorf("comment id must be >= 1")
+	}
+
+	id, urlCommentID, err := mz.ParseThreadTarget(rawTarget)
+	if err != nil {
+		return err
+	}
+	if urlCommentID > 0 && *comment > 0 && urlCommentID != *comment {
+		return fmt.Errorf("conflicting comment IDs: URL specifies %d, --comment specifies %d", urlCommentID, *comment)
+	}
+	commentID := *comment
+	if commentID == 0 {
+		commentID = urlCommentID
+	}
+
+	if commentID > 0 && (visited["since"] || *all || *resume) {
+		return fmt.Errorf("--comment cannot be combined with --since, --all, or --resume")
+	}
+	if *resume && visited["since"] {
+		return fmt.Errorf("--resume cannot be combined with --since")
 	}
 
 	cl := mz.NewClient(cf.clientOpts())
-	th, err := cl.FetchThread(ctx, id, mz.ThreadOptions{
-		Page:     *page,
-		All:      *all,
-		MaxPages: *maxPages,
-		Since:    *since,
-		Flat:     *flat,
-	})
-	if err != nil {
-		return err
+	var th *mz.Thread
+	if *resume {
+		store, err := mz.DefaultBookmarkStore()
+		if err != nil {
+			return err
+		}
+		bm, found, err := store.Get(id)
+		if err != nil {
+			return err
+		}
+		if found && bm.LastSeq > 0 {
+			if *all {
+				th, err = cl.ThreadSinceAll(ctx, id, bm.LastSeq, *maxPages)
+			} else {
+				th, err = cl.ThreadSince(ctx, id, bm.LastSeq, *page)
+			}
+			if err != nil {
+				return err
+			}
+			if *flat {
+				th.Comments = mz.FlattenComments(th.Comments)
+			}
+			th.ResumedFrom = bm.LastSeq
+		} else {
+			th, err = cl.FetchThread(ctx, id, mz.ThreadOptions{
+				Page:     *page,
+				All:      *all,
+				MaxPages: *maxPages,
+				Flat:     *flat,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		if th.HasNext || *page > 1 {
+			fmt.Fprintf(stderr, "note: bookmark for thread #%d not advanced (stays at seq=%d) because unread replies span multiple pages; rerun with --resume --all\n",
+				id, bm.LastSeq)
+		} else {
+			newSeq := max(bm.LastSeq, max(th.MaxSeq, th.LatestSeq))
+			title := th.Story.Title
+			if title == "" {
+				title = bm.Title
+			}
+			link := th.Story.Link
+			if link == "" {
+				link = bm.Link
+			}
+			if link == "" {
+				link = fmt.Sprintf("%s/item/%d", cl.BaseURL(), id)
+			}
+			if err := store.Upsert(mz.Bookmark{
+				ThreadID:  id,
+				Title:     title,
+				Link:      link,
+				LastSeq:   newSeq,
+				UpdatedAt: time.Now().UTC(),
+			}); err != nil {
+				return err
+			}
+		}
+	} else {
+		th, err = cl.FetchThread(ctx, id, mz.ThreadOptions{
+			Page:      *page,
+			All:       *all,
+			MaxPages:  *maxPages,
+			Since:     *since,
+			CommentID: commentID,
+			Flat:      *flat,
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	if th.HasNext && (format == "jsonl" || *all) {
@@ -366,8 +456,12 @@ func cmdUser(ctx context.Context, cf commonFlags, args []string, stdout, stderr 
 func cmdSearch(ctx context.Context, cf commonFlags, args []string, stdout, stderr io.Writer) error {
 	fs := newSubFS("search", stderr)
 	cf.bind(fs)
-	page := fs.Int("page", 1, "Page number")
-	q, err := parseOnePositional(fs, args, "mz search <keyword> [--page N]")
+	page := fs.Int("page", 1, "Page number (for title search)")
+	comments := fs.Bool("comments", false, "Search recent comments with variant matching and thread expansion")
+	all := fs.Bool("all", false, "Search both story titles and recent comments")
+	pages := fs.Int("pages", 3, "Comment pages to scan (1-10, with --comments or --all)")
+	expand := fs.Int("expand", 3, "Matching threads to expand (0-5, with --comments or --all)")
+	q, err := parseOnePositional(fs, args, "mz search <query> [--comments|--all] [--page N] [--pages N] [--expand N]")
 	if err != nil {
 		return err
 	}
@@ -375,15 +469,184 @@ func cmdSearch(ctx context.Context, cf commonFlags, args []string, stdout, stder
 	if err != nil {
 		return err
 	}
+	if *comments && *all {
+		return fmt.Errorf("--comments and --all cannot be combined")
+	}
 	if *page < 1 {
 		return fmt.Errorf("page must be >= 1")
 	}
+	if *pages < 1 || *pages > 10 {
+		return fmt.Errorf("pages must be between 1 and 10")
+	}
+	if *expand < 0 || *expand > 5 {
+		return fmt.Errorf("expand must be between 0 and 5")
+	}
+
 	cl := mz.NewClient(cf.clientOpts())
-	fp, err := cl.Search(ctx, q, *page)
+	expandArg := *expand
+	if expandArg == 0 {
+		expandArg = -1
+	}
+	opts := mz.CommentSearchOptions{
+		Pages:         *pages,
+		ExpandThreads: expandArg,
+	}
+
+	switch {
+	case *all:
+		res, err := cl.SearchAll(ctx, q, *page, opts)
+		if err != nil {
+			return err
+		}
+		switch format {
+		case "json":
+			return writeJSON(stdout, res)
+		case "jsonl":
+			if (res.Titles == nil || len(res.Titles.Stories) == 0) && (res.Comments == nil || res.Comments.TotalMatches == 0) && res.Comments != nil {
+				fmt.Fprintf(stderr, "note: 0 matches (scanned %d comments across %d pages, expanded %d threads)\n",
+					res.Comments.CommentsScanned, res.Comments.PagesScanned, res.Comments.ThreadsExpanded)
+				return nil
+			}
+			enc := json.NewEncoder(stdout)
+			if res.Titles != nil {
+				for _, st := range res.Titles.Stories {
+					if err := enc.Encode(map[string]any{"kind": "story", "story": st}); err != nil {
+						return err
+					}
+				}
+			}
+			if res.Comments != nil {
+				for _, th := range res.Comments.Threads {
+					for _, cm := range th.Matches {
+						if err := enc.Encode(map[string]any{
+							"kind":         "comment",
+							"thread_id":    th.ThreadID,
+							"thread_title": th.ThreadTitle,
+							"expanded":     th.Expanded,
+							"comment":      cm,
+						}); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		case "md", "markdown":
+			_, err := io.WriteString(stdout, mz.FormatAllSearchMarkdown(res))
+			return err
+		default:
+			_, err := io.WriteString(stdout, mz.FormatAllSearchHuman(res))
+			return err
+		}
+
+	case *comments:
+		res, err := cl.SearchComments(ctx, q, opts)
+		if err != nil {
+			return err
+		}
+		switch format {
+		case "json":
+			return writeJSON(stdout, res)
+		case "jsonl":
+			if res.TotalMatches == 0 {
+				fmt.Fprintf(stderr, "note: 0 matches (scanned %d comments across %d pages, expanded %d threads)\n",
+					res.CommentsScanned, res.PagesScanned, res.ThreadsExpanded)
+				return nil
+			}
+			enc := json.NewEncoder(stdout)
+			for _, th := range res.Threads {
+				for _, cm := range th.Matches {
+					if err := enc.Encode(map[string]any{
+						"thread_id":    th.ThreadID,
+						"thread_title": th.ThreadTitle,
+						"expanded":     th.Expanded,
+						"comment":      cm,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		case "md", "markdown":
+			_, err := io.WriteString(stdout, mz.FormatCommentSearchMarkdown(res))
+			return err
+		default:
+			_, err := io.WriteString(stdout, mz.FormatCommentSearchHuman(res))
+			return err
+		}
+
+	default:
+		fp, err := cl.Search(ctx, q, *page)
+		if err != nil {
+			return err
+		}
+		return outputFeed(fp, format, stdout)
+	}
+}
+
+func cmdBookmarks(cf commonFlags, args []string, stdout, stderr io.Writer) error {
+	fs := newSubFS("bookmarks", stderr)
+	cf.bind(fs)
+	delID := fs.Int64("delete", 0, "Delete saved bookmark for thread ID")
+	if err := parseNoPositional(fs, args); err != nil {
+		return err
+	}
+	format, err := cf.resolveFormat()
 	if err != nil {
 		return err
 	}
-	return outputFeed(fp, format, stdout)
+	store, err := mz.DefaultBookmarkStore()
+	if err != nil {
+		return err
+	}
+	visited := visitedFlags(fs)
+	if visited["delete"] {
+		if *delID < 1 {
+			return fmt.Errorf("--delete requires a thread id >= 1")
+		}
+		deleted, err := store.Delete(*delID)
+		if err != nil {
+			return err
+		}
+		switch format {
+		case "json":
+			return writeJSON(stdout, map[string]any{"thread_id": *delID, "deleted": deleted})
+		case "jsonl":
+			return json.NewEncoder(stdout).Encode(map[string]any{"thread_id": *delID, "deleted": deleted})
+		default:
+			if deleted {
+				_, err := fmt.Fprintf(stdout, "Deleted bookmark for thread #%d.\n", *delID)
+				return err
+			}
+			_, err := fmt.Fprintf(stdout, "No bookmark found for thread #%d.\n", *delID)
+			return err
+		}
+	}
+
+	list, err := store.List()
+	if err != nil {
+		return err
+	}
+	switch format {
+	case "json":
+		return writeJSON(stdout, list)
+	case "jsonl":
+		return writeJSONL(stdout, list)
+	case "md", "markdown":
+		_, err := io.WriteString(stdout, mz.FormatBookmarksMarkdown(list))
+		return err
+	default:
+		_, err := io.WriteString(stdout, mz.FormatBookmarksHuman(list))
+		return err
+	}
+}
+
+func visitedFlags(fs *flag.FlagSet) map[string]bool {
+	seen := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		seen[f.Name] = true
+	})
+	return seen
 }
 
 func cmdMCP(ctx context.Context, cf commonFlags, args []string, stderr io.Writer) error {
@@ -499,26 +762,32 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `mz: read Macchina Zero from the terminal or an AI assistant (MCP)
 
 Examples:
-  mz top                  Front-page stories
-  mz new                  Newest stories
-  mz thread 27            Read a discussion and its comments
-  mz communities          List active communities
-  mz community ai         Stories in #ai
-  mz user antirez         User profile and recent posts
-  mz search redis         Search recent titles by one word
-  mz mcp                  Start the read-only MCP server for AI assistants
+  mz top                                   Front-page stories
+  mz new                                   Newest stories
+  mz thread 27                             Read a discussion and its comments
+  mz thread 29 --comment 47                Focus a specific comment and its context
+  mz thread 29 --resume                    Read only new replies since last visit
+  mz bookmarks                             List saved local reading bookmarks
+  mz communities                           List active communities
+  mz community ai                          Stories in #ai
+  mz user antirez                          User profile and recent posts
+  mz search redis                          Search recent titles by one word
+  mz search "T3 Code" --comments           Search recent comments with thread expansion
+  mz search "T3 Code" --all                Search both titles and recent comments
+  mz mcp                                   Start the MCP server for AI assistants
 
 Commands:
-  top, trending  Front-page stories (--page N, --rss)
-  new            Newest stories (--page N, --rss)
-  thread <id>    Discussion and comments (--page N, --all, --since SEQ, --flat)
-  comments       Recent global comments (--page N, --rss)
-  communities    Active communities and open proposals
-  community <c>  Stories in community #<c> (--new, --page N)
-  user <name>    User profile and recent activity (--page N)
-  search <word>  Search recent titles by one keyword (--page N)
-  mcp            Run the stdio MCP server
-  version        Print version
+  top, trending    Front-page stories (--page N, --rss)
+  new              Newest stories (--page N, --rss)
+  thread <id|url>  Discussion and comments (--page N, --all, --since SEQ, --comment ID, --resume, --flat)
+  bookmarks        List or delete local reading bookmarks (--delete ID)
+  comments         Recent global comments (--page N, --rss)
+  communities      Active communities and open proposals
+  community <c>    Stories in community #<c> (--new, --page N)
+  user <name>      User profile and recent activity (--page N)
+  search <query>   Search titles or comments (--comments, --all, --page N, --pages N, --expand N)
+  mcp              Run the stdio MCP server
+  version          Print version
 
 Options:
   --json         Output JSON (shorthand for --format json)

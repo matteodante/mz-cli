@@ -325,17 +325,26 @@ func (s *Server) handle(ctx context.Context, req parsedRequest) rpcResponse {
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool, *rpcError) {
 	var args struct {
-		ID       *int64 `json:"id"`
-		Page     *int   `json:"page"`
-		All      bool   `json:"all"`
-		Since    *int64 `json:"since"`
-		Flat     bool   `json:"flat"`
-		RSS      bool   `json:"rss"`
-		Name     string `json:"name"`
-		SortNew  bool   `json:"sort_new"`
-		Username string `json:"username"`
-		Query    string `json:"query"`
-		Format   string `json:"format"`
+		ID            *int64 `json:"id"`
+		CommentID     *int64 `json:"comment_id"`
+		Page          *int   `json:"page"`
+		Pages         *int   `json:"pages"`
+		ExpandThreads *int   `json:"expand_threads"`
+		All           bool   `json:"all"`
+		Since         *int64 `json:"since"`
+		Resume        bool   `json:"resume"`
+		Flat          bool   `json:"flat"`
+		RSS           bool   `json:"rss"`
+		Name          string `json:"name"`
+		SortNew       bool   `json:"sort_new"`
+		Username      string `json:"username"`
+		Query         string `json:"query"`
+		Scope         string `json:"scope"`
+		Action        string `json:"action"`
+		LastSeq       *int64 `json:"last_seq"`
+		Title         string `json:"title"`
+		Link          string `json:"link"`
+		Format        string `json:"format"`
 	}
 	if len(rawArgs) > 0 && !bytes.Equal(rawArgs, []byte("null")) {
 		if rawArgs[0] != '{' {
@@ -362,6 +371,13 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return "", false, &rpcError{Code: -32602, Message: "since must be >= 0"}
 		}
 		since = *args.Since
+	}
+	var commentID int64
+	if args.CommentID != nil {
+		if *args.CommentID < 1 {
+			return "", false, &rpcError{Code: -32602, Message: "comment_id must be >= 1"}
+		}
+		commentID = *args.CommentID
 	}
 	asJSON := args.Format == "json"
 
@@ -408,15 +424,43 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if args.ID == nil || *args.ID < 1 {
 			return "", false, &rpcError{Code: -32602, Message: "id is required and must be >= 1"}
 		}
-		th, err := s.client.FetchThread(ctx, *args.ID, mz.ThreadOptions{
-			Page:     page,
-			All:      args.All,
-			MaxPages: 5,
-			Since:    since,
-			Flat:     args.Flat,
-		})
+		if commentID > 0 && (args.Since != nil || args.All || args.Resume) {
+			return "", false, &rpcError{Code: -32602, Message: "comment_id cannot be combined with since, all, or resume"}
+		}
+		if args.Resume && args.Since != nil {
+			return "", false, &rpcError{Code: -32602, Message: "resume cannot be combined with since"}
+		}
+
+		opts := mz.ThreadOptions{
+			Page:      page,
+			All:       args.All,
+			MaxPages:  5,
+			Since:     since,
+			CommentID: commentID,
+			Flat:      args.Flat,
+		}
+		var resumedFrom int64
+		if args.Resume {
+			store, err := mz.DefaultBookmarkStore()
+			if err != nil {
+				return formatToolError("mz_thread", err), true, nil
+			}
+			bm, found, err := store.Get(*args.ID)
+			if err != nil {
+				return formatToolError("mz_thread", err), true, nil
+			}
+			if found && bm.LastSeq > 0 {
+				opts.Since = bm.LastSeq
+				resumedFrom = bm.LastSeq
+			}
+		}
+
+		th, err := s.client.FetchThread(ctx, *args.ID, opts)
 		if err != nil {
 			return formatToolError("mz_thread", err), true, nil
+		}
+		if resumedFrom > 0 {
+			th.ResumedFrom = resumedFrom
 		}
 		text, isErr := renderResult(th, asJSON, func() string { return mz.FormatThreadMarkdown(th) })
 		return text, isErr, nil
@@ -474,11 +518,132 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if strings.TrimSpace(args.Query) == "" {
 			return "", false, &rpcError{Code: -32602, Message: "query is required"}
 		}
-		fp, err := s.client.Search(ctx, args.Query, page)
-		if err != nil {
-			return formatToolError("mz_search", err), true, nil
+		scope := args.Scope
+		if scope == "" {
+			scope = "titles"
 		}
-		text, isErr := renderResult(fp, asJSON, func() string { return mz.FormatFeedMarkdown(fp) })
+		if scope != "titles" && scope != "comments" && scope != "all" {
+			return "", false, &rpcError{Code: -32602, Message: fmt.Sprintf("invalid scope %q: expected \"titles\", \"comments\", or \"all\"", scope)}
+		}
+		scanPages := 3
+		if args.Pages != nil {
+			if *args.Pages < 1 || *args.Pages > 5 {
+				return "", false, &rpcError{Code: -32602, Message: "pages must be between 1 and 5"}
+			}
+			scanPages = *args.Pages
+		}
+		expandThreads := 3
+		if args.ExpandThreads != nil {
+			if *args.ExpandThreads < 0 || *args.ExpandThreads > 5 {
+				return "", false, &rpcError{Code: -32602, Message: "expand_threads must be between 0 and 5"}
+			}
+			expandThreads = *args.ExpandThreads
+			if expandThreads == 0 {
+				expandThreads = -1
+			}
+		}
+		searchOpts := mz.CommentSearchOptions{
+			Pages:         scanPages,
+			ExpandThreads: expandThreads,
+		}
+
+		switch scope {
+		case "comments":
+			res, err := s.client.SearchComments(ctx, args.Query, searchOpts)
+			if err != nil {
+				return formatToolError("mz_search", err), true, nil
+			}
+			text, isErr := renderResult(res, asJSON, func() string { return mz.FormatCommentSearchMarkdown(res) })
+			return text, isErr, nil
+		case "all":
+			res, err := s.client.SearchAll(ctx, args.Query, page, searchOpts)
+			if err != nil {
+				return formatToolError("mz_search", err), true, nil
+			}
+			text, isErr := renderResult(res, asJSON, func() string { return mz.FormatAllSearchMarkdown(res) })
+			return text, isErr, nil
+		default:
+			fp, err := s.client.Search(ctx, args.Query, page)
+			if err != nil {
+				return formatToolError("mz_search", err), true, nil
+			}
+			text, isErr := renderResult(fp, asJSON, func() string { return mz.FormatFeedMarkdown(fp) })
+			return text, isErr, nil
+		}
+
+	case "mz_bookmarks":
+		store, err := mz.DefaultBookmarkStore()
+		if err != nil {
+			return formatToolError("mz_bookmarks", err), true, nil
+		}
+		list, err := store.List()
+		if err != nil {
+			return formatToolError("mz_bookmarks", err), true, nil
+		}
+		text, isErr := renderResult(list, asJSON, func() string { return mz.FormatBookmarksMarkdown(list) })
+		return text, isErr, nil
+
+	case "mz_bookmark":
+		if args.Action != "set" && args.Action != "delete" {
+			return "", false, &rpcError{Code: -32602, Message: "action is required and must be \"set\" or \"delete\""}
+		}
+		if args.ID == nil || *args.ID < 1 {
+			return "", false, &rpcError{Code: -32602, Message: "id is required and must be >= 1"}
+		}
+		if args.LastSeq != nil && *args.LastSeq < 0 {
+			return "", false, &rpcError{Code: -32602, Message: "last_seq must be >= 0"}
+		}
+		store, err := mz.DefaultBookmarkStore()
+		if err != nil {
+			return formatToolError("mz_bookmark", err), true, nil
+		}
+		if args.Action == "delete" {
+			deleted, err := store.Delete(*args.ID)
+			if err != nil {
+				return formatToolError("mz_bookmark", err), true, nil
+			}
+			res := map[string]any{"thread_id": *args.ID, "deleted": deleted}
+			text, isErr := renderResult(res, asJSON, func() string {
+				if deleted {
+					return fmt.Sprintf("Deleted bookmark for thread #%d.\n", *args.ID)
+				}
+				return fmt.Sprintf("No bookmark found for thread #%d.\n", *args.ID)
+			})
+			return text, isErr, nil
+		}
+
+		existing, _, err := store.Get(*args.ID)
+		if err != nil {
+			return formatToolError("mz_bookmark", err), true, nil
+		}
+		bm := mz.Bookmark{
+			ThreadID: *args.ID,
+			Title:    existing.Title,
+			Link:     existing.Link,
+			LastSeq:  existing.LastSeq,
+		}
+		if args.LastSeq != nil {
+			bm.LastSeq = *args.LastSeq
+		}
+		if t := strings.TrimSpace(args.Title); t != "" {
+			bm.Title = t
+		}
+		if l := strings.TrimSpace(args.Link); l != "" {
+			bm.Link = l
+		}
+		if bm.Link == "" {
+			bm.Link = fmt.Sprintf("%s/item/%d", s.client.BaseURL(), *args.ID)
+		}
+		if err := store.Upsert(bm); err != nil {
+			return formatToolError("mz_bookmark", err), true, nil
+		}
+		saved, _, err := store.Get(*args.ID)
+		if err != nil {
+			return formatToolError("mz_bookmark", err), true, nil
+		}
+		text, isErr := renderResult(saved, asJSON, func() string {
+			return fmt.Sprintf("Saved bookmark for thread #%d (last_seq=%d).\n", saved.ThreadID, saved.LastSeq)
+		})
 		return text, isErr, nil
 
 	default:
@@ -547,13 +712,15 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "mz_thread",
-			Description: "Fetch a discussion thread and its comment tree by story ID.",
+			Description: "Fetch a discussion thread and its comment tree by story ID, focus a specific comment branch, or resume from a saved local bookmark.",
 			InputSchema: objectSchema(map[string]any{
-				"id":    map[string]any{"type": "integer", "minimum": 1, "description": "Numeric story ID."},
-				"page":  map[string]any{"type": "integer", "minimum": 1, "description": "Comment page number (default 1)."},
-				"all":   map[string]any{"type": "boolean", "description": "Fetch up to 5 comment pages and reattach cross-page replies."},
-				"since": map[string]any{"type": "integer", "minimum": 0, "description": "Return only comments newer than this sequence number."},
-				"flat":  map[string]any{"type": "boolean", "description": "Flatten nested comments into a single list."},
+				"id":         map[string]any{"type": "integer", "minimum": 1, "description": "Numeric story ID."},
+				"page":       map[string]any{"type": "integer", "minimum": 1, "description": "Comment page number (default 1)."},
+				"all":        map[string]any{"type": "boolean", "description": "Fetch up to 5 comment pages and reattach cross-page replies."},
+				"since":      map[string]any{"type": "integer", "minimum": 0, "description": "Return only comments newer than this sequence number."},
+				"comment_id": map[string]any{"type": "integer", "minimum": 1, "description": "Focus a specific comment with its ancestor path and reply subtree (cannot combine with since, all, or resume)."},
+				"resume":     map[string]any{"type": "boolean", "description": "Read-only resume from the saved local bookmark's last_seq (cannot combine with since or comment_id)."},
+				"flat":       map[string]any{"type": "boolean", "description": "Flatten nested comments into a single list."},
 			}, "id"),
 			Annotations: readOnly("Read Macchina Zero thread"),
 		},
@@ -590,12 +757,33 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "mz_search",
-			Description: "Search recent Macchina Zero story titles by one keyword.",
+			Description: "Search recent Macchina Zero story titles, recent comments (with variant matching and thread expansion), or both.",
 			InputSchema: objectSchema(map[string]any{
-				"query": map[string]any{"type": "string", "minLength": 1, "description": "Single keyword."},
-				"page":  map[string]any{"type": "integer", "minimum": 1, "description": "Page number (default 1)."},
+				"query":          map[string]any{"type": "string", "minLength": 1, "description": "Search query (one word for scope=titles; multi-word phrases supported for scope=comments and scope=all)."},
+				"scope":          map[string]any{"type": "string", "enum": []string{"titles", "comments", "all"}, "description": "Search scope: titles (default), comments, or all."},
+				"page":           map[string]any{"type": "integer", "minimum": 1, "description": "Title search page number (default 1)."},
+				"pages":          map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "description": "Global comment pages to scan when scope is comments or all (1-5, default 3)."},
+				"expand_threads": map[string]any{"type": "integer", "minimum": 0, "maximum": 5, "description": "Matching threads to expand when scope is comments or all (0-5, default 3)."},
 			}, "query"),
-			Annotations: readOnly("Search Macchina Zero recent titles"),
+			Annotations: readOnly("Search Macchina Zero titles and comments"),
+		},
+		{
+			Name:        "mz_bookmarks",
+			Description: "List saved local reading bookmarks for Macchina Zero threads.",
+			InputSchema: objectSchema(nil),
+			Annotations: toolAnnotations{Title: "List local reading bookmarks", ReadOnlyHint: true, OpenWorldHint: false},
+		},
+		{
+			Name:        "mz_bookmark",
+			Description: "Save or delete a local reading bookmark for a Macchina Zero thread.",
+			InputSchema: objectSchema(map[string]any{
+				"action":   map[string]any{"type": "string", "enum": []string{"set", "delete"}, "description": "Action to perform: set or delete."},
+				"id":       map[string]any{"type": "integer", "minimum": 1, "description": "Numeric thread ID."},
+				"last_seq": map[string]any{"type": "integer", "minimum": 0, "description": "Last read comment sequence number (for action=set)."},
+				"title":    map[string]any{"type": "string", "description": "Optional thread title (for action=set)."},
+				"link":     map[string]any{"type": "string", "description": "Optional thread URL (for action=set)."},
+			}, "action", "id"),
+			Annotations: toolAnnotations{Title: "Update local reading bookmark", ReadOnlyHint: false, OpenWorldHint: false},
 		},
 	}
 }

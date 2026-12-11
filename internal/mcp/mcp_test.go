@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -115,8 +117,24 @@ func TestMCPProtocolAndToolCalls(t *testing.T) {
 	if err := json.Unmarshal([]byte(byID["4"]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 8 || !listResp.Result.Tools[0].Annotations.ReadOnlyHint || !listResp.Result.Tools[0].Annotations.OpenWorldHint {
-		t.Fatalf("expected 8 read-only annotated MCP tools, got %+v", listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("expected 10 annotated MCP tools, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	}
+	byName := map[string]toolDef{}
+	for _, td := range listResp.Result.Tools {
+		byName[td.Name] = td
+	}
+	if !byName["mz_trending"].Annotations.ReadOnlyHint || !byName["mz_trending"].Annotations.OpenWorldHint {
+		t.Fatalf("mz_trending must be readOnly+openWorld: %+v", byName["mz_trending"].Annotations)
+	}
+	if !byName["mz_thread"].Annotations.ReadOnlyHint || !byName["mz_thread"].Annotations.OpenWorldHint {
+		t.Fatalf("mz_thread must be readOnly+openWorld: %+v", byName["mz_thread"].Annotations)
+	}
+	if !byName["mz_bookmarks"].Annotations.ReadOnlyHint || byName["mz_bookmarks"].Annotations.OpenWorldHint {
+		t.Fatalf("mz_bookmarks must be readOnly+closedWorld: %+v", byName["mz_bookmarks"].Annotations)
+	}
+	if byName["mz_bookmark"].Annotations.ReadOnlyHint || byName["mz_bookmark"].Annotations.OpenWorldHint {
+		t.Fatalf("mz_bookmark must be write+closedWorld: %+v", byName["mz_bookmark"].Annotations)
 	}
 
 	if !strings.Contains(byID["5"], "MCP Test Story") {
@@ -148,5 +166,158 @@ func TestMCPProtocolAndToolCalls(t *testing.T) {
 
 	if !strings.Contains(byID["11"], `"isError":true`) || !strings.Contains(byID["11"], "resource not found") {
 		t.Fatalf("404 tool error must be actionable isError:true, got: %s", byID["11"])
+	}
+}
+
+func TestMCPCommentSearchFocusAndBookmarks(t *testing.T) {
+	bmPath := filepath.Join(t.TempDir(), "bookmarks.json")
+	t.Setenv("MZ_BOOKMARKS_FILE", bmPath)
+
+	var seenURIs []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenURIs = append(seenURIs, r.URL.RequestURI())
+		switch r.URL.Path {
+		case "/comments":
+			_, _ = w.Write([]byte(`<!doctype html><html><body><main id="main">
+				<article class="comment" id="c47">
+					<a class="source" href="/item/29">↳ Coding Agents</a>
+					<div class="comment-row"><div class="score"><b>5</b></div><div class="comment-content">
+						<div class="meta">
+							<a class="author" href="/u/alice">alice</a>
+							<a href="/item/29?focus=47#c47" title="11 Dec 2026, 10:00 UTC">1h ago</a>
+						</div>
+						<div class="body">Testing T3Code right now.</div>
+					</div></div>
+				</article>
+			</main></body></html>`))
+		case "/search":
+			_, _ = w.Write([]byte(`<!doctype html><html><body><main id="main">
+				<article class="story" id="i29"><div class="score"><b>9</b></div><div class="story-main"><h2><a class="headline" href="/item/29">T3-Code Editor</a></h2></div></article>
+				<article class="story" id="i30"><div class="score"><b>4</b></div><div class="story-main"><h2><a class="headline" href="/item/30">Clean Code</a></h2></div></article>
+			</main></body></html>`))
+		case "/item/29":
+			if r.URL.Query().Get("show") == "new" && r.URL.Query().Get("since") == "10" {
+				_, _ = w.Write([]byte(`<!doctype html><html><body><main id="main">
+					<section class="lead"><article class="story" id="i29"><div class="score"><b>9</b></div><div class="story-main"><h2><a class="headline" href="/item/29">Coding Agents</a></h2></div></article></section>
+					<div class="bar thread-tabs" data-thread="29" data-latest="15" data-since="10"></div>
+					<section class="comments">
+						<article class="comment" id="c55" data-seq="15">
+							<div class="comment-row"><div class="score"><b>3</b></div><div class="comment-content"><div class="meta"><a class="author" href="/u/newuser">newuser</a></div><div class="body">Fresh reply</div></div></div>
+						</article>
+					</section>
+				</main></body></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<!doctype html><html><body><main id="main">
+				<section class="lead"><article class="story" id="i29"><div class="score"><b>9</b></div><div class="story-main"><h2><a class="headline" href="/item/29">Coding Agents</a></h2></div></article></section>
+				<section class="comments">
+					<article class="comment" id="c40" data-seq="1">
+						<div class="comment-row"><div class="score"><b>2</b></div><div class="comment-content"><div class="meta"><a class="author" href="/u/root">root</a></div><div class="body">Parent</div></div></div>
+						<div class="branch">
+							<article class="comment" id="c47" data-seq="10">
+								<div class="comment-row"><div class="score"><b>5</b></div><div class="comment-content"><div class="meta"><a class="author" href="/u/alice">alice</a></div><div class="body">Testing T3Code right now.</div></div></div>
+							</article>
+						</div>
+					</article>
+					<article class="comment" id="c99" data-seq="12">
+						<div class="comment-row"><div class="score"><b>1</b></div><div class="comment-content"><div class="meta"><a class="author" href="/u/other">other</a></div><div class="body">Unrelated root</div></div></div>
+					</article>
+				</section>
+			</main></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	srv := New(mz.Options{BaseURL: upstream.URL, Delay: -1}, "0.2.0")
+
+	call := func(name string, args string) (string, bool, *rpcError) {
+		return srv.callTool(context.Background(), name, json.RawMessage(args))
+	}
+
+	if _, _, perr := call("mz_search", `{"query":"T3 Code","scope":"bogus"}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for invalid scope, got %+v", perr)
+	}
+	if _, _, perr := call("mz_search", `{"query":"T3 Code","scope":"comments","pages":6}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for pages=6, got %+v", perr)
+	}
+	if _, _, perr := call("mz_search", `{"query":"T3 Code","scope":"comments","expand_threads":6}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for expand_threads=6, got %+v", perr)
+	}
+
+	txt, isErr, perr := call("mz_search", `{"query":"T3 Code","scope":"all","pages":2,"expand_threads":0,"format":"json"}`)
+	if perr != nil || isErr {
+		t.Fatalf("mz_search scope=all failed: isErr=%v perr=%+v txt=%s", isErr, perr, txt)
+	}
+	var allRes mz.AllSearchResult
+	if err := json.Unmarshal([]byte(txt), &allRes); err != nil {
+		t.Fatalf("unmarshal all search result: %v", err)
+	}
+	if len(allRes.Titles.Stories) != 1 || allRes.Titles.Stories[0].ID != 29 {
+		t.Fatalf("expected filtered title match #29, got %+v", allRes.Titles.Stories)
+	}
+	if allRes.Comments.TotalMatches != 1 || allRes.Comments.ThreadsExpanded != 0 {
+		t.Fatalf("expected 1 comment match and 0 expanded threads (expand_threads=0), got %+v", allRes.Comments)
+	}
+
+	if _, _, perr := call("mz_thread", `{"id":29,"comment_id":47,"since":5}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for comment_id+since, got %+v", perr)
+	}
+	if _, _, perr := call("mz_thread", `{"id":29,"comment_id":47,"all":true}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for comment_id+all, got %+v", perr)
+	}
+	if _, _, perr := call("mz_thread", `{"id":29,"comment_id":47,"resume":true}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for comment_id+resume, got %+v", perr)
+	}
+	if _, _, perr := call("mz_thread", `{"id":29,"resume":true,"since":5}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for resume+since, got %+v", perr)
+	}
+
+	focusMD, isErr, perr := call("mz_thread", `{"id":29,"comment_id":47}`)
+	if perr != nil || isErr || !strings.Contains(focusMD, "[FOCUSED]") || strings.Contains(focusMD, "Unrelated root") {
+		t.Fatalf("unexpected focused thread markdown: isErr=%v perr=%+v\n%s", isErr, perr, focusMD)
+	}
+
+	if _, _, perr := call("mz_bookmark", `{"action":"bad","id":29}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for bad bookmark action, got %+v", perr)
+	}
+	if _, _, perr := call("mz_bookmark", `{"action":"set","id":29,"last_seq":-1}`); perr == nil || perr.Code != -32602 {
+		t.Fatalf("expected -32602 for negative last_seq, got %+v", perr)
+	}
+
+	if _, isErr, perr := call("mz_bookmark", `{"action":"set","id":29,"last_seq":10,"title":"Coding Agents"}`); perr != nil || isErr {
+		t.Fatalf("mz_bookmark set failed: isErr=%v perr=%+v", isErr, perr)
+	}
+
+	beforeBytes, err := os.ReadFile(bmPath)
+	if err != nil {
+		t.Fatalf("read bookmark file: %v", err)
+	}
+
+	resumedMD, isErr, perr := call("mz_thread", `{"id":29,"resume":true}`)
+	if perr != nil || isErr {
+		t.Fatalf("mz_thread resume failed: isErr=%v perr=%+v txt=%s", isErr, perr, resumedMD)
+	}
+	if !strings.Contains(resumedMD, "Fresh reply") || !strings.Contains(resumedMD, "Resumed from seq 10") {
+		t.Fatalf("expected resumed thread markdown with fresh reply and footer, got:\n%s", resumedMD)
+	}
+
+	afterBytes, err := os.ReadFile(bmPath)
+	if err != nil {
+		t.Fatalf("read bookmark file after resume: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("mz_thread resume must be strictly read-only and must not modify bookmarks file")
+	}
+
+	listJSON, isErr, perr := call("mz_bookmarks", `{"format":"json"}`)
+	if perr != nil || isErr || !strings.Contains(listJSON, `"thread_id": 29`) {
+		t.Fatalf("mz_bookmarks failed: isErr=%v perr=%+v txt=%s", isErr, perr, listJSON)
+	}
+
+	delJSON, isErr, perr := call("mz_bookmark", `{"action":"delete","id":29,"format":"json"}`)
+	if perr != nil || isErr || !strings.Contains(delJSON, `"deleted": true`) {
+		t.Fatalf("mz_bookmark delete failed: isErr=%v perr=%+v txt=%s", isErr, perr, delJSON)
 	}
 }
