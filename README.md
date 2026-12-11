@@ -18,9 +18,10 @@ Una volta collegato, fai domande normali:
 
 - "Cosa è trending su Macchina Zero adesso?"
 - "Leggi la discussione più attiva di oggi e riassumi i punti principali."
-- "Ricontrolla quel thread e dimmi solo cosa è stato scritto di nuovo rispetto a prima."
+- "Salva il punto a cui siamo arrivati su quel thread, poi ricontrollalo più tardi e dimmi solo le novità."
 - "Di cosa si parla oggi in `#ai`?"
-- "Cerca i post recenti che parlano di Linux."
+- "Cerca nei titoli e nei commenti recenti chi parla di T3 Code."
+- "Apri questo link a un commento e spiegami il contesto: `https://macchinazero.com/item/29?focus=47#c47`"
 
 <details>
 <summary>Installazione e configurazione MCP manuale</summary>
@@ -93,13 +94,18 @@ Installa `mz` con un comando:
 Poi esegui:
 
 ```sh
-mz top                  # Storie in prima pagina
-mz new                  # Storie più recenti
-mz thread 27            # Leggi una discussione e i commenti
-mz communities          # Elenco community attive e proposte
-mz community ai         # Storie in #ai
-mz user antirez         # Profilo utente e post recenti
-mz search redis         # Cerca nei titoli recenti con una parola
+mz top                            # Storie in prima pagina
+mz new                            # Storie più recenti
+mz thread 27                      # Leggi una discussione e i commenti
+mz thread 29 --comment 47         # Apri un commento con il suo contesto
+mz thread 29 --resume             # Leggi solo le risposte nuove dall'ultima volta
+mz bookmarks                      # Segnalibri locali salvati
+mz communities                    # Elenco community attive e proposte
+mz community ai                   # Storie in #ai
+mz user antirez                   # Profilo utente e post recenti
+mz search redis                   # Cerca nei titoli recenti con una parola
+mz search "T3 Code" --comments    # Cerca nei commenti recenti (anche T3Code / t3-code)
+mz search "T3 Code" --all         # Cerca insieme nei titoli e nei commenti
 ```
 
 ---
@@ -118,9 +124,10 @@ After setup, ask normal questions:
 
 - "What is trending on Macchina Zero right now?"
 - "Read the most active discussion today and summarize the main opinions."
-- "Check that thread again and tell me only what is new since last time."
+- "Bookmark where we stopped in that thread, then check later and tell me only what is new."
 - "What are people talking about in `#ai`?"
-- "Find recent posts about Linux."
+- "Search recent titles and comments for mentions of T3 Code."
+- "Open this comment link and explain the context: `https://macchinazero.com/item/29?focus=47#c47`"
 
 <details>
 <summary>Manual install and MCP setup</summary>
@@ -193,13 +200,18 @@ Install `mz` with one command:
 Then run:
 
 ```sh
-mz top                  # Front-page stories
-mz new                  # Newest stories
-mz thread 27            # Read a discussion and its comments
-mz communities          # List active communities and open proposals
-mz community ai         # Stories in #ai
-mz user antirez         # User profile and recent posts
-mz search redis         # Search recent titles by one word
+mz top                            # Front-page stories
+mz new                            # Newest stories
+mz thread 27                      # Read a discussion and its comments
+mz thread 29 --comment 47         # Focus a comment with its parent chain and replies
+mz thread 29 --resume             # Read only new replies since your last visit
+mz bookmarks                      # List saved local reading bookmarks
+mz communities                    # List active communities and open proposals
+mz community ai                   # Stories in #ai
+mz user antirez                   # User profile and recent posts
+mz search redis                   # Search recent titles by one word
+mz search "T3 Code" --comments    # Search recent comments (matches T3Code, t3-code, etc.)
+mz search "T3 Code" --all         # Search both titles and recent comments
 ```
 
 ---
@@ -214,23 +226,27 @@ mz search redis         # Search recent titles by one word
 - `--json` or `--format jsonl` for structured output (`--format md` for Markdown).
 - `--rss` on `top`, `new`, and `comments` to read the official RSS feeds (page 1 only).
 - `--page N` to browse older pages.
-- `--all` (up to `--max-pages`, default 10), `--since SEQ` (newer comments only), and `--flat` on `thread`.
+- On `thread <id|url>`: accepts a numeric ID or direct item/comment URL (such as `https://macchinazero.com/item/29?focus=47#c47`), plus `--all` (up to `--max-pages`, default 10), `--since SEQ` (newer comments only), `--comment ID` (pruned ancestor path + reply subtree marked `[FOCUSED]`), `--resume` (reads from and updates the local bookmark), and `--flat`.
+- On `bookmarks`: lists saved local reading bookmarks (`--delete ID` removes one). Stored in `<UserConfigDir>/mz/bookmarks.json` (override with `MZ_BOOKMARKS_FILE`).
+- On `search <query>`: `--comments` scans recent global comments with case/punctuation variant matching and expands matching threads (`--pages` 1–10 default 3, `--expand` 0–5 default 3); `--all` searches both story titles and comments.
 - `--delay` (default `1s`), `--base-url` (default `https://macchinazero.com`), and `--user-agent`.
 
 ### MCP tools
 
-`mz mcp` speaks stdio JSON-RPC 2.0 (MCP `2025-06-18` or `2024-11-05`). Every tool advertises `readOnlyHint: true` and `openWorldHint: true`. See [AGENTS.md](AGENTS.md) for agent setup instructions.
+`mz mcp` speaks stdio JSON-RPC 2.0 (MCP `2025-06-18` or `2024-11-05`). Upstream tools advertise `readOnlyHint: true` and `openWorldHint: true`; `mz_bookmarks` advertises `readOnlyHint: true` and `openWorldHint: false`; `mz_bookmark` advertises `readOnlyHint: false` and `openWorldHint: false`. See [AGENTS.md](AGENTS.md) for agent setup instructions.
 
 | Tool | Required arguments | Optional arguments |
 | --- | --- | --- |
 | `mz_trending` | None | `page`, `rss` (page 1 only), `format` (`markdown` or `json`) |
 | `mz_new` | None | `page`, `rss` (page 1 only), `format` |
-| `mz_thread` | `id` | `page`, `all` (up to 5 pages, reattaches cross-page replies), `since`, `flat`, `format` |
+| `mz_thread` | `id` | `page`, `all` (up to 5 pages, reattaches cross-page replies), `since`, `comment_id` (focused branch), `resume` (read-only bookmark lookup), `flat`, `format` |
 | `mz_comments` | None | `page`, `rss` (page 1 only), `format` |
 | `mz_communities` | None | `format` |
 | `mz_community` | `name` | `sort_new`, `page`, `format` |
 | `mz_user` | `username` | `page`, `format` |
-| `mz_search` | `query` | `page`, `format` |
+| `mz_search` | `query` | `scope` (`titles`, `comments`, or `all`), `page`, `pages` (1–5), `expand_threads` (0–5), `format` |
+| `mz_bookmarks` | None | `format` |
+| `mz_bookmark` | `action` (`set` or `delete`), `id` | `last_seq`, `title`, `link`, `format` |
 
 ### Go library
 

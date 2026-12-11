@@ -19,24 +19,31 @@ Follow these steps when asked to install `mz` and configure MCP on a user's mach
    - OpenCode: add `"macchinazero": {"type": "local", "command": ["<path-to-mz>", "mcp"]}` under `mcp` in `opencode.json`.
    - Other MCP hosts (such as T3 Code or Antigravity): use the host's native MCP registration tool or settings with transport `stdio`, command `<path-to-mz>`, and args `["mcp"]`.
 4. Verify the MCP server works end to end.
-   - Call `mz_trending` (or pipe an `initialize` + `tools/list` JSON-RPC request into `mz mcp`) and confirm 8 read-only tools are returned.
+   - Call `mz_trending` (or pipe an `initialize` + `tools/list` JSON-RPC request into `mz mcp`) and confirm 10 tools are returned.
 
 ## How to call `mz` as an agent
 
 1. Prefer the stdio MCP server (`mz mcp`) when your client supports MCP (`2025-06-18` or `2024-11-05`).
-   - Tools: `mz_trending`, `mz_new`, `mz_thread`, `mz_comments`, `mz_communities`, `mz_community`, `mz_user`, `mz_search`.
+   - Upstream read-only tools (`readOnlyHint: true, openWorldHint: true`): `mz_trending`, `mz_new`, `mz_thread`, `mz_comments`, `mz_communities`, `mz_community`, `mz_user`, `mz_search`.
+   - Local bookmark tools: `mz_bookmarks` (`readOnlyHint: true, openWorldHint: false`) lists saved reading positions; `mz_bookmark` (`readOnlyHint: false, openWorldHint: false`) sets or deletes a bookmark.
    - Every tool accepts `format` (`markdown` default, or `json`).
-   - Story and comment bodies are never truncated. Markdown output prints the next page number when more results exist, and `mz_thread` prints the latest sequence number so you can pass `since` on later polls.
+   - Story and comment bodies are never truncated. Markdown output prints the next page number when more results exist, and `mz_thread` prints the latest sequence number so you can pass `since` or save a bookmark with `mz_bookmark`.
    - Pass `"rss": true` (page 1 only) on `mz_trending`, `mz_new`, or `mz_comments` to read the smaller XML RSS feeds when scores and comment counts are not needed.
-   - Pass `"flat": true`, `"all": true` (up to 5 pages), or `"since": <seq>` on `mz_thread`.
+   - On `mz_thread`: pass `"flat": true`, `"all": true` (up to 5 pages), `"since": <seq>`, `"comment_id": <id>` (pruned ancestor path + reply subtree marked `[FOCUSED]`), or `"resume": true` (read-only lookup of the saved bookmark's `last_seq` without modifying disk).
+   - On `mz_search`: pass `"scope": "titles" | "comments" | "all"`, `"pages"` (1–5, default 3), and `"expand_threads"` (0–5, default 3). Comment search matches case/punctuation variants and reports scan coverage even when zero matches are found.
 2. When using the shell, call the CLI with `--format md`, `--json`, or `--format jsonl`.
    - `mz top --rss --format md`
    - `mz thread 27 --json`
-   - `mz thread 27 --since <last_seq> --json`
+   - `mz thread 29 --comment 47 --format md`
+   - `mz thread "https://macchinazero.com/item/29?focus=47#c47" --format md`
+   - `mz thread 29 --resume --json`
+   - `mz bookmarks --json`
+   - `mz search "T3 Code" --comments --json`
+   - `mz search "T3 Code" --all --format md`
 
 ## Code layout
 
-- `pkg/mz`: HTTP client (`client.go`), HTML5 parser (`parse_html.go`), RSS 2.0 parser (`parse_rss.go`), domain types (`types.go`), and text/Markdown formatters (`format.go`).
+- `pkg/mz`: HTTP client and thread target/focus logic (`client.go`), HTML5 parser (`parse_html.go`), RSS 2.0 parser (`parse_rss.go`), comment/all search (`search.go`), local bookmark store (`bookmarks.go`), domain types (`types.go`), and text/Markdown formatters (`format.go`).
 - `internal/mcp`: Stdio JSON-RPC 2.0 MCP server (`mcp.go`).
 - `cmd/mz`: CLI entrypoint (`main.go`).
 
