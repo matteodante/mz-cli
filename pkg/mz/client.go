@@ -306,20 +306,95 @@ func (c *Client) Search(ctx context.Context, keyword string, page int) (*FeedPag
 
 // ThreadOptions configures Client.FetchThread.
 type ThreadOptions struct {
-	Page     int
-	All      bool
-	MaxPages int
-	Since    int64
-	Flat     bool
+	Page      int
+	All       bool
+	MaxPages  int
+	Since     int64
+	CommentID int64
+	Flat      bool
 }
 
-// FetchThread fetches a thread using unified page, incremental since, pagination, and flattening options.
+// ParseThreadTarget parses a numeric thread ID or a full/relative Macchina Zero item/comment URL.
+func ParseThreadTarget(raw string) (threadID int64, commentID int64, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, 0, fmt.Errorf("thread target is required")
+	}
+
+	if !strings.HasPrefix(s, "+") && !strings.HasPrefix(s, "-") {
+		if id, parseErr := strconv.ParseInt(s, 10, 64); parseErr == nil {
+			if id < 1 {
+				return 0, 0, fmt.Errorf("invalid thread id %q: must be >= 1", raw)
+			}
+			return id, 0, nil
+		}
+	}
+
+	u, err := url.Parse(s)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid thread target %q: %w", raw, err)
+	}
+	if u.Scheme != "" || u.Host != "" {
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return 0, 0, fmt.Errorf("invalid thread target %q: expected numeric ID or /item/<id> URL", raw)
+		}
+	}
+
+	path := strings.TrimSuffix(u.Path, "/")
+	if !strings.HasPrefix(path, "/item/") {
+		return 0, 0, fmt.Errorf("invalid thread target %q: expected numeric ID or /item/<id> URL", raw)
+	}
+	idPart := strings.TrimPrefix(path, "/item/")
+	if idPart == "" || strings.Contains(idPart, "/") || strings.HasPrefix(idPart, "+") || strings.HasPrefix(idPart, "-") {
+		return 0, 0, fmt.Errorf("invalid thread target %q: expected numeric ID or /item/<id> URL", raw)
+	}
+	threadID, err = strconv.ParseInt(idPart, 10, 64)
+	if err != nil || threadID < 1 {
+		return 0, 0, fmt.Errorf("invalid thread id in %q", raw)
+	}
+
+	var focusID int64
+	if focusRaw := strings.TrimSpace(u.Query().Get("focus")); focusRaw != "" {
+		focusID, err = strconv.ParseInt(focusRaw, 10, 64)
+		if err != nil || focusID < 1 || strings.HasPrefix(focusRaw, "+") {
+			return 0, 0, fmt.Errorf("invalid focus comment id %q in %q", focusRaw, raw)
+		}
+	}
+
+	var fragID int64
+	if u.Fragment != "" {
+		if !strings.HasPrefix(u.Fragment, "c") {
+			return 0, 0, fmt.Errorf("invalid comment anchor #%s in %q", u.Fragment, raw)
+		}
+		fragRaw := strings.TrimPrefix(u.Fragment, "c")
+		fragID, err = strconv.ParseInt(fragRaw, 10, 64)
+		if err != nil || fragID < 1 || strings.HasPrefix(fragRaw, "+") {
+			return 0, 0, fmt.Errorf("invalid comment anchor #%s in %q", u.Fragment, raw)
+		}
+	}
+
+	if focusID > 0 && fragID > 0 && focusID != fragID {
+		return 0, 0, fmt.Errorf("conflicting comment IDs in %q: focus=%d and #c%d", raw, focusID, fragID)
+	}
+	if focusID > 0 {
+		commentID = focusID
+	} else {
+		commentID = fragID
+	}
+	return threadID, commentID, nil
+}
+
+// FetchThread fetches a thread using unified page, focus, incremental since, pagination, and flattening options.
 func (c *Client) FetchThread(ctx context.Context, id int64, opts ThreadOptions) (*Thread, error) {
 	var (
 		th  *Thread
 		err error
 	)
 	switch {
+	case opts.CommentID > 0:
+		th, err = c.ThreadFocus(ctx, id, opts.CommentID)
+	case opts.Since > 0 && opts.All:
+		th, err = c.ThreadSinceAll(ctx, id, opts.Since, opts.MaxPages)
 	case opts.Since > 0:
 		th, err = c.ThreadSince(ctx, id, opts.Since, opts.Page)
 	case opts.All:
@@ -334,6 +409,62 @@ func (c *Client) FetchThread(ctx context.Context, id int64, opts ThreadOptions) 
 		th.Comments = FlattenComments(th.Comments)
 	}
 	return th, nil
+}
+
+// ThreadFocus fetches /item/<threadID>?focus=<commentID> and prunes comments to the ancestor path,
+// the target comment, and its full reply subtree. When ancestors or replies span pages, it merges
+// up to 5 thread pages to preserve full cross-page branch context.
+func (c *Client) ThreadFocus(ctx context.Context, threadID, commentID int64) (*Thread, error) {
+	if threadID < 1 {
+		return nil, fmt.Errorf("invalid thread id: %d", threadID)
+	}
+	if commentID < 1 {
+		return nil, fmt.Errorf("invalid comment id: %d", commentID)
+	}
+	path := fmt.Sprintf("/item/%d?focus=%d", threadID, commentID)
+	body, err := c.get(ctx, path, "text/html")
+	if err != nil {
+		return nil, err
+	}
+	th, err := ParseThreadHTML(body, c.baseURL, 1)
+	if err != nil {
+		return nil, err
+	}
+	pruned, found := pruneToCommentBranch(th.Comments, commentID)
+	if !found {
+		return nil, fmt.Errorf("comment %d not found in thread %d", commentID, threadID)
+	}
+
+	needsCrossPage := th.HasNext || (len(pruned) > 0 && pruned[0].ParentID != 0 && pruned[0].ParentID != th.Story.ID)
+	if needsCrossPage {
+		if full, err := c.ThreadAll(ctx, threadID, 5); err == nil {
+			if fullPruned, ok := pruneToCommentBranch(full.Comments, commentID); ok {
+				th = full
+				pruned = fullPruned
+			}
+		}
+	}
+
+	th.Comments = pruned
+	th.FocusedCommentID = commentID
+	th.CommentTotal, th.MaxSeq = countAndMaxSeq(th.Comments)
+	return th, nil
+}
+
+func pruneToCommentBranch(comments []Comment, targetID int64) ([]Comment, bool) {
+	for _, c := range comments {
+		if c.ID == targetID {
+			return []Comment{c}, true
+		}
+		if len(c.Children) > 0 {
+			if sub, ok := pruneToCommentBranch(c.Children, targetID); ok {
+				kept := c
+				kept.Children = sub
+				return []Comment{kept}, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // Thread fetches one page of a discussion thread ("/item/<id>").
@@ -379,6 +510,44 @@ func (c *Client) ThreadSince(ctx context.Context, id int64, sinceSeq int64, page
 	th.Mode = "new"
 	th.Since = sinceSeq
 	return th, nil
+}
+
+// ThreadSinceAll fetches up to maxPages of comments posted after sinceSeq and merges them.
+func (c *Client) ThreadSinceAll(ctx context.Context, id int64, sinceSeq int64, maxPages int) (*Thread, error) {
+	if maxPages <= 0 {
+		maxPages = 20
+	}
+	first, err := c.ThreadSince(ctx, id, sinceSeq, 1)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]bool, len(first.Comments))
+	for _, cm := range first.Comments {
+		if cm.ID != 0 {
+			seen[cm.ID] = true
+		}
+	}
+	for page := 2; first.HasNext && page <= maxPages; page++ {
+		next, err := c.ThreadSince(ctx, id, sinceSeq, page)
+		if err != nil {
+			return nil, err
+		}
+		for _, cm := range next.Comments {
+			if cm.ID != 0 && seen[cm.ID] {
+				continue
+			}
+			if cm.ID != 0 {
+				seen[cm.ID] = true
+			}
+			first.Comments = append(first.Comments, cm)
+		}
+		first.MaxSeq = max(first.MaxSeq, next.MaxSeq)
+		first.LatestSeq = max(first.LatestSeq, next.LatestSeq)
+		first.HasNext = next.HasNext
+		first.NextPage = next.NextPage
+	}
+	first.CommentTotal, first.MaxSeq = countAndMaxSeq(first.Comments)
+	return first, nil
 }
 
 // ThreadAll fetches up to maxPages of a thread, merges comments, and reattaches cross-page replies to their parents.

@@ -297,21 +297,35 @@ func ParseUserHTML(raw []byte, baseURL, username string, page int) (*UserProfile
 			}
 			if name := directText(h1); name != "" {
 				up.Username = name
-			}
-		}
-		for c := bar.FirstChild; c != nil; c = c.NextSibling {
-			if isElem(c, "span") {
-				txt := strings.TrimSpace(textContent(c))
-				if strings.HasPrefix(txt, "Joined ") {
-					parts := strings.Split(txt, "·")
-					joinedStr := strings.TrimSpace(strings.TrimPrefix(parts[0], "Joined "))
-					up.JoinedText = joinedStr
-					up.JoinedAt = parseDate(joinedStr)
-					if m := rePublished.FindStringSubmatch(txt); len(m) == 2 {
-						up.PublishedCount, _ = strconv.Atoi(m[1])
-					}
+			} else if sp := findFirst(h1, func(n *html.Node) bool {
+				return isElem(n, "span") && !hasClass(n, "mod-badge")
+			}); sp != nil {
+				if name := strings.TrimSpace(textContent(sp)); name != "" {
+					up.Username = name
 				}
 			}
+		}
+		for _, sp := range findAll(bar, func(n *html.Node) bool { return isElem(n, "span") }) {
+			txt := strings.TrimSpace(strings.ReplaceAll(textContent(sp), "\u00a0", " "))
+			if !strings.HasPrefix(txt, "Joined ") {
+				continue
+			}
+			parts := strings.Split(txt, "·")
+			joinedStr := strings.TrimSpace(strings.TrimPrefix(parts[0], "Joined "))
+			up.JoinedText = joinedStr
+			if timeEl := findFirst(sp, func(n *html.Node) bool { return isElem(n, "time") && attr(n, "title") != "" }); timeEl != nil {
+				up.JoinedAt = parseDate(attr(timeEl, "title"))
+				if up.JoinedText == "" {
+					up.JoinedText = strings.TrimSpace(textContent(timeEl))
+				}
+			}
+			if up.JoinedAt == nil {
+				up.JoinedAt = parseDate(joinedStr)
+			}
+			if m := rePublished.FindStringSubmatch(txt); len(m) == 2 {
+				up.PublishedCount, _ = strconv.Atoi(m[1])
+			}
+			break
 		}
 	}
 

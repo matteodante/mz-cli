@@ -93,20 +93,22 @@ type CommentsPage struct {
 
 // Thread represents a story together with its comment tree or flat comment list.
 type Thread struct {
-	Story        Story     `json:"story"`
-	Page         int       `json:"page"`
-	Mode         string    `json:"mode,omitempty"`
-	Since        int64     `json:"since,omitempty"`
-	LatestSeq    int64     `json:"latest_seq,omitempty"`
-	MaxSeq       int64     `json:"max_seq,omitempty"`
-	Closed       bool      `json:"closed,omitempty"`
-	Comments     []Comment `json:"comments"`
-	CommentTotal int       `json:"comment_total"`
-	HasPrev      bool      `json:"has_prev,omitempty"`
-	PrevPage     int       `json:"prev_page,omitempty"`
-	HasNext      bool      `json:"has_next,omitempty"`
-	NextPage     int       `json:"next_page,omitempty"`
-	ScrapedAt    time.Time `json:"scraped_at"`
+	Story            Story     `json:"story"`
+	Page             int       `json:"page"`
+	Mode             string    `json:"mode,omitempty"`
+	Since            int64     `json:"since,omitempty"`
+	ResumedFrom      int64     `json:"resumed_from,omitempty"`
+	FocusedCommentID int64     `json:"focused_comment_id,omitempty"`
+	LatestSeq        int64     `json:"latest_seq,omitempty"`
+	MaxSeq           int64     `json:"max_seq,omitempty"`
+	Closed           bool      `json:"closed,omitempty"`
+	Comments         []Comment `json:"comments"`
+	CommentTotal     int       `json:"comment_total"`
+	HasPrev          bool      `json:"has_prev,omitempty"`
+	PrevPage         int       `json:"prev_page,omitempty"`
+	HasNext          bool      `json:"has_next,omitempty"`
+	NextPage         int       `json:"next_page,omitempty"`
+	ScrapedAt        time.Time `json:"scraped_at"`
 }
 
 // FlattenComments returns all comments in pre-order traversal with Children cleared.
@@ -175,4 +177,50 @@ type UserProfile struct {
 	HasNext        bool                `json:"has_next,omitempty"`
 	NextPage       int                 `json:"next_page,omitempty"`
 	ScrapedAt      time.Time           `json:"scraped_at"`
+}
+
+// CommentSearchOptions configures Client.SearchComments.
+// Zero values use defaults (Pages=3, ExpandThreads=3, ThreadPages=3).
+// A negative ExpandThreads disables thread expansion.
+type CommentSearchOptions struct {
+	Pages         int
+	ExpandThreads int
+	ThreadPages   int
+}
+
+// ThreadCommentMatches groups matching comments belonging to one thread.
+type ThreadCommentMatches struct {
+	ThreadID    int64     `json:"thread_id"`
+	ThreadTitle string    `json:"thread_title,omitempty"`
+	ThreadLink  string    `json:"thread_link,omitempty"`
+	Expanded    bool      `json:"expanded,omitempty"`
+	Matches     []Comment `json:"matches"`
+}
+
+// CommentSearchResult holds matching comments and scan coverage metadata.
+type CommentSearchResult struct {
+	Query           string                 `json:"query"`
+	PagesScanned    int                    `json:"pages_scanned"`
+	CommentsScanned int                    `json:"comments_scanned"`
+	ThreadsExpanded int                    `json:"threads_expanded"`
+	OldestCommentAt *time.Time             `json:"oldest_comment_at,omitempty"`
+	Threads         []ThreadCommentMatches `json:"threads"`
+	TotalMatches    int                    `json:"total_matches"`
+	ScrapedAt       time.Time              `json:"scraped_at"`
+}
+
+// AllSearchResult combines story title search and comment search results.
+type AllSearchResult struct {
+	Query    string               `json:"query"`
+	Titles   *FeedPage            `json:"titles,omitempty"`
+	Comments *CommentSearchResult `json:"comments,omitempty"`
+}
+
+// Bookmark tracks the last read sequence number for a thread.
+type Bookmark struct {
+	ThreadID  int64     `json:"thread_id"`
+	Title     string    `json:"title,omitempty"`
+	Link      string    `json:"link,omitempty"`
+	LastSeq   int64     `json:"last_seq"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
