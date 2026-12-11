@@ -1,0 +1,7 @@
+/mz
+/mz.exe
+*.jsonl
+mzstate.json
+data/
+dist/
+.DS_Store
